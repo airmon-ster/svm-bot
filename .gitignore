@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtualenv (label_creation's env - huge, machine-specific, never belongs in git)
+label_creation/env/
+
+# Video files (large binaries - training/reference footage, not source)
+*.mp4
+label_creation/videos/
+
+# Packet captures (raw network traffic - see CLAUDE.md's "abandoned approach" section)
+*.pcap
+*.pcapng
+baseline.json
+
+# Generated/ephemeral run artifacts
+pose_log_*.csv
+.narrow_scan_candidates.json
+
+# Local machine-specific config (paths/usernames specific to this machine)
+.claude/settings.local.json
+.mcp.json
