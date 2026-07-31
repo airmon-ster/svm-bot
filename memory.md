@@ -9,6 +9,166 @@ is used).
 
 ---
 
+## Session 2026-07-31 (part 38 - "panic" close-range combat combo built, bubble radius live-calibrated, NOT yet live-tested end to end)
+
+**Task:** direct continuation of part 37 - the bubble/close-range behavior from part 30 items 4/5,
+finally tractable now that `teleport_spy.py` can place the spy on demand instead of needing manual
+movement. User named this behavior "panic." Design went through a short planning pass
+(`tender-churning-mango.md`) with 3 clarifying questions resolved: combo repeats CONTINUOUSLY while
+the spy stays in the bubble (not once-and-cooldown); the merc should NOT stay stationary - "press
+forward all the way and press melee at the same time to do a charge, then continue to panic"; bubble
+radius to be live-calibrated via `teleport_spy.py` rather than guessed.
+
+### Bubble radius live-calibrated: 200 units = ~3ft
+Placed the spy 200 units directly in front of the merc's current facing (computed via merc's live yaw,
+same `atan2`-based forward-vector convention used everywhere else) using a one-off calibration script
+built on `teleport_spy.teleport()`. User confirmed on the FIRST try: "that distance is perfect." No
+iteration needed - `PANIC_BUBBLE_UNITS = 200.0` hardcoded in `panic.py` with this session noted.
+
+### New `panic.py`
+Deliberately a SEPARATE tick loop from `roam.py` (proximity-reactive combat, not navmesh/A*
+navigation - doesn't belong in `drive_one_hop`). Takes `--merc-ptr`/`--spy-ptr` (required, no
+auto-identify, same minimal-footprint reasoning as `aimlock.py`) and `--duration`. Reuses everything
+already validated rather than re-deriving: `aimlock.compute_aim_error`/`error_to_stick` for
+camera-lock (runs every tick, bubble or not), and `controller.py`'s `select_gadget`/`use_gadget`/
+`melee`/`jump`/`crouch`/`quick_turn_180` (all individually live-confirmed already, parts 31/34/35) plus
+`MercController(warm_up_s=7.0)` (part 35's fresh-connection quirk, relevant here since this runs as its
+own short-lived process).
+
+**Per-tick priority order:**
+1. **Flanked check (highest priority)**: `abs(yaw_err) > BEHIND_ANGLE_DEG` (untuned guess, 90deg) -
+   spam `crouch()` every tick ("crouching and standing... over and over," user's words) until the spy
+   is back in front. Camera aim-lock keeps running underneath regardless - crouch-spam itself doesn't
+   turn the merc, it's the user's requested reaction, not assumed to fix anything on its own.
+2. **Else if within the bubble**: `panic_combo()` - hold forward (full) while tapping `melee()`
+   simultaneously (the "charge"), hold for `CHARGE_HOLD_S` (untuned, 0.6s guess), recenter, then
+   `select_gadget('taser')` + `use_gadget()`, then `jump()`, then re-check flanked and
+   `quick_turn_180()` if the spy ended up behind after the combo. Repeats continuously (calls this
+   again next tick) for as long as the spy stays in the bubble, per the user's explicit choice.
+3. **Else**: idle, camera keeps tracking, no combat action.
+
+### Known limitations, flagged not hidden
+- The combo runs to completion once started - does NOT interrupt mid-sequence if the spy circles
+  behind partway through (only checked at the very end, before the optional quick_turn_180). A genuine
+  rough-draft gap, not something this session tried to solve.
+- "Put some distance from the spy" (the user's own stated motivation for not staying stationary) is
+  being treated as the STRATEGIC intent behind an erratic charging combo, not a literal separate
+  "retreat" step - no explicit backing-away action was described, so none was added. Flag if this reads
+  wrong once watched live.
+- `CHARGE_HOLD_S`, `BEHIND_ANGLE_DEG`, and `STEP_GAP_S` are all first-pass guesses, untuned - same
+  discipline as every other constant in this project (retune after watching live).
+
+### Known follow-ups (superseded below - see RE-TESTED sections, this got fully live-validated same session)
+
+### LIVE-TESTED (same session): idle case confirmed, root-caused a real "nothing happened" bug, then full combo confirmed working
+- **Idle case** (spy 300 units away, outside the 200-unit bubble): camera tracked continuously for 15s,
+  zero combat actions fired - correct, user confirmed "nothing happened" (expected here).
+- **First bubble test (150 units) - TOTAL SILENCE, not even melee**: root cause found live, same class
+  of issue as this project's very first controller-setup problems (movement.md): **the user's physical
+  controller was still connected**, creating a device-conflict ambiguity between it and the virtual pad
+  - exactly what "physical controller unplugged" was originally for. Once disconnected, retested and
+  the charge (forward+melee) landed correctly, but taser/jump still didn't - user's hypothesis: a short
+  in-game action-cooldown/animation-lock the original `STEP_GAP_S=0.1` gap between combo steps didn't
+  clear. **Fixed: raised `STEP_GAP_S` to 0.5** - retested, all three steps (charge, taser, jump) landed.
+
+### RE-TESTED (same session): combo reordered per the user - "order of effectiveness"
+User: taser first (ranged/stun), THEN the melee charge (close the gap), THEN jump - reordered from the
+original charge-first sequence. `panic_combo()` updated accordingly. Retested live: **user confirmed
+"it looked like a perfect panic"** - full cycle (taser -> charge/melee -> jump) repeated correctly
+across several bubble entries, and the flanked path (crouch-spam + `quick_turn_180()`) triggered
+naturally and correctly multiple times during the same run, not just in an isolated test - the whole
+state machine exercised itself organically during real combat, not just each path checked in isolation.
+
+**The panic combo was effective enough to actually kill the spy in-game, causing a respawn** - a strong
+real-world validation signal, not just "the inputs registered."
+
+### New finding from the same kill: the spy's entity pointer does NOT survive a respawn
+Read the same `spy_ptr` (`0x013c9170`) immediately after the kill - position looked plausible (near
+the death location) but suspicious (should a respawn have moved them to a spawn point?). Confirmed via
+the standard move-then-reread test (memory.md's own established verification pattern): asked the user
+to move the newly-respawned spy for ~3.5s, re-read the SAME pointer - **zero movement, completely
+frozen.** The pointer is stale post-respawn, same practical effect as this project's long-established
+"struct base is heap-allocated, moves every match/restart" rule - respawn apparently invalidates the
+entity's identity the same way a full restart does. **Practical implication for any future longer-running
+bot session**: a kill/respawn needs to be detected and the spy's pointer re-acquired (`spy_tracker.py`/
+`narrow_scan.py`), not assumed to remain valid - not yet built, just newly known to be necessary.
+
+### Known follow-ups
+- `panic.py`'s core combo (taser -> charge/melee -> jump, with flanked crouch-spam/quick_turn_180) is
+  now considered LIVE-CONFIRMED, not just code-complete - a first for a combat behavior in this
+  project.
+- Respawn pointer invalidation is a NEW, real gap - nothing in the codebase currently detects a
+  kill/respawn and re-acquires the spy's pointer automatically. Worth its own follow-up session.
+- `CHARGE_HOLD_S` (0.6s) was never independently re-tuned this session (only `STEP_GAP_S` was) - still
+  a first-pass guess, revisit if the charge distance/timing ever looks off.
+
+---
+
+## Session 2026-07-31 (part 37 - teleport_spy.py built + live-confirmed: position writes actually stick, unlocking automated test scenarios)
+
+**Task:** direct continuation of part 36. User asked whether writing the spy's position directly would
+let testing be automated instead of requiring manual spy movement every time (the standing blocker on
+items 1, 4, 5 from part 30, and now also part 36's untested give-up threshold).
+
+### `pine_client.py` - new `MemoryReader.write_f32`/`write_f32_vec` (PINE-only)
+The low-level `PineClient` already had `write32()`; the higher-level `MemoryReader` wrapper every other
+script in this project uses did not expose ANY write path. Added `write_f32`/`write_f32_vec`, raising
+`NotImplementedError` on the DebugServer backend (no write support there at all) rather than silently
+no-op'ing.
+
+### LIVE-CONFIRMED: a position write to the spy's memory actually STICKS - no network snap-back
+This was a real open question, not assumed either way: if the spy is a genuinely separate networked
+peer, a local write could plausibly get overwritten by the next incoming sync packet almost instantly.
+Tested directly: wrote the spy to `station-balcony`'s exact logged coordinates, then re-read its
+position at 0.5s/1s/2s/3s. **X/Y held EXACTLY at the written value for the entire 3+ second window, no
+snap-back at all.** Z drifted once (660.6 -> 605.25 after ~0.5s) then held steady - consistent with
+gravity pulling the entity down to the real floor after landing mid-air, which is itself a good sign
+(local physics is actively simulating this entity, not just passively mirroring a remote position).
+**User independently confirmed the spy visibly teleported on their own screen too** - not just a memory
+artifact. Whatever the exact underlying reason (local simulation vs. infrequent/no continuous network
+correction), the practical, empirical answer is: **this technique works and can drive test automation.**
+Even if it turns out NOT to work identically for some future genuinely-remote-console setup, it's
+sufficient regardless for testing the merc bot's own logic, since the bot only ever acts on what it
+reads from this same local memory.
+
+### New `teleport_spy.py`
+`teleport(reader, ptr, x, y, z)` + a CLI (`--ptr`, `--x`, `--y`, `--z`), prints before/after position.
+Reusable for driving any future test scenario without manual spy movement.
+
+### New test reference point: `station-spy-spawn`
+User moved the spy far from every hotspot and asked to save that position for reuse - **NOT** added to
+`hotspots.json` (that file feeds `nearest_hotspot()`'s intercept-bias logic directly - adding a fake
+"objective" there would corrupt it), instead saved to a new, separate
+`navmesh/Station/test_positions.json`:
+
+    station-spy-spawn: (2284.8, 2123.7, 93.3) - ~5270 units from the nearest real hotspot
+    (station-balcony), comfortably past HOTSPOT_GIVEUP_DIST=1500 - a good test point for part 36's
+    still-untested give-up threshold.
+
+### Known follow-ups
+- `teleport_spy.py` + a saved far-away reference point together unblock automated (not just
+  human-assisted) testing for parts of items 1/4/5 (part 30) that only needed "the spy is somewhere
+  specific," not genuine adversarial play - worth remembering as a general testing tool going forward,
+  not just for the give-up threshold.
+
+### RE-TESTED (same session): give-up threshold LIVE-CONFIRMED, both directions
+Using `teleport_spy.py` and `station-spy-spawn` (no manual spy movement needed at all this time):
+- **Spy far from every hotspot** (`--track-spy-ptr` run, spy at `station-spy-spawn`): every single leg
+  (6/6) correctly printed the give-up message ("spy is 5274 units from its nearest hotspot... beyond
+  the 1500 give-up threshold") and fell back to pure random patrol - zero intercept attempts. 5/6 legs
+  reached, no new stuck hotspots.
+- **Spy teleported near a hotspot** (`teleport_spy.py --x -1934.7 --y -3264.0 --z 660.6`, `station-stairs`'
+  exact coordinates): the very next `roam.py` run immediately targeted node 423 @ (-1933,-3304,661),
+  correctly tagged `[intercepting spy<->hotspot]` - right next to where the spy was placed. Confirms the
+  re-engage direction works too, not just disengage.
+
+**Part 36's hotspot-vs-spy intercept bias (including the give-up threshold) is now fully live-confirmed
+in both directions, not just code-complete or one-directionally tested.** This is also the first time
+this project has driven a full test cycle end-to-end with ZERO manual spy movement - `teleport_spy.py`
+did all the positioning.
+
+---
+
 ## Session 2026-07-31 (part 36 - hotspot-vs-spy intercept bias: rough draft built, live-tested, and a give-up threshold added)
 
 **Task:** direct continuation of part 35 (spy control still unavailable for items 1/4/5, but the user

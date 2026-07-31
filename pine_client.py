@@ -272,6 +272,23 @@ class MemoryReader:
         raw = self.read_bytes(addr, n * 4)
         return struct.unpack(f"<{n}f", raw)
 
+    def write_f32(self, addr: int, value: float):
+        """PINE-only (DebugServerClient exposes no write path at all) - raises
+        NotImplementedError on the DebugServer backend rather than silently
+        doing nothing. Added 2026-07-31 to test whether writing a live
+        entity's position actually sticks or gets overwritten by the next
+        network sync - see memory.md for why that distinction matters before
+        trusting this for anything beyond a one-off experiment."""
+        if not hasattr(self._backend, "write32"):
+            raise NotImplementedError(
+                f"{self.backend_name} backend does not support writes (PINE only)")
+        packed = struct.unpack("<I", struct.pack("<f", value))[0]
+        self._backend.write32(addr, packed)
+
+    def write_f32_vec(self, addr: int, values):
+        for i, v in enumerate(values):
+            self.write_f32(addr + i * 4, v)
+
     def close(self):
         self._backend.close()
 
