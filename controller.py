@@ -45,7 +45,12 @@ PCSX2.ini) - Y sign CORRECTED from empirical testing, see move_forward():
                                      for this game is a quick_turn_180(), not a button.
     Circle (B / FaceEast)  -> crouch/toggle-stance (best-effort guess, NOT verified)
     Square (X / FaceWest)  -> action/interact (best-effort guess, NOT verified)
-    Triangle (Y / FaceNorth) -> weapon/gadget select (best-effort guess, NOT verified)
+    Triangle (Y / FaceNorth) -> JUMP - CORRECTED 2026-07-31 by the user (memory.md part 30):
+                                        previously guessed as weapon/gadget select (also unverified) -
+                                        same kind of wrong-button assumption as the original melee/jump
+                                        mixup (see melee()'s docstring). The REAL gadget/taser switch
+                                        binding is now unknown - was never actually Triangle, still
+                                        needs live discovery (memory.md part 30, item 4).
 """
 
 import time
@@ -61,9 +66,33 @@ except ImportError as e:
 
 
 class MercController:
-    """Thin wrapper around a virtual Xbox 360 pad for driving the merc."""
+    """Thin wrapper around a virtual Xbox 360 pad for driving the merc.
 
-    def __init__(self):
+    `warm_up_s` (default 0, opt-in): found live 2026-07-31 (memory.md part 35,
+    while testing gadget select/use, the first inputs this project ever sent
+    via left trigger/left shoulder): a freshly-created virtual pad needs ~7s
+    before PCSX2 reliably accepts input from it AT ALL (holding left trigger
+    produced nothing until a 7s wait was added), and SEPARATELY, the very
+    first real button press after that wait can still be silently dropped
+    (3 identical left-bumper presses in a row: 1st did nothing, 2nd and 3rd
+    both worked - user's own hypothesis: "there may also be something in
+    pcsx2 where it ignores the first input of any kind"). Neither mechanism
+    is fully understood, and this DOESN'T retroactively explain why every
+    OTHER script in this project (sticks, face-button taps) has worked
+    without an explicit wait - plausibly because those scripts already did
+    enough incidental setup (PINE connection, registry walk, etc.) before
+    their first real input to absorb both delays naturally. Left as opt-in
+    rather than a forced default for that reason - explicitly pass
+    `warm_up_s=7.0` (or similar) for short/one-shot scripts that send a
+    real input soon after construction, especially ones using left
+    trigger/left shoulder (select_gadget/use_gadget) which have the least
+    track record. Does NOT try to auto-absorb the "first press dropped"
+    part - no evidence a neutral update() counts as satisfying it, only a
+    real press was ever observed to (see the caveat above) - callers
+    hitting this on something latency/reliability-critical should send a
+    harmless throwaway real press first and discard its effect."""
+
+    def __init__(self, warm_up_s=0.0):
         try:
             self.gamepad = vg.VX360Gamepad()
         except Exception as e:
@@ -74,6 +103,8 @@ class MercController:
                 "retry."
             ) from e
         self.stop()
+        if warm_up_s > 0:
+            time.sleep(warm_up_s)
 
     # -- low-level helpers ---------------------------------------------
 
@@ -229,7 +260,11 @@ class MercController:
         throughout this project's history under that wrong assumption -
         renamed so the name matches what it actually does. Not currently used
         for stuck-recovery anywhere (see quick_turn_180() for the real escape
-        maneuver) - kept in case melee itself is ever separately useful."""
+        maneuver) - kept in case melee itself is ever separately useful.
+
+        Dual-purpose per the user, 2026-07-31: while LEFT TRIGGER is held,
+        this same button instead SELECTS the spytrap gadget - see
+        select_gadget(). Plain (untriggered) press is melee."""
         self._tap_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_A)
 
     def quick_turn_180(self, tap_s=0.02, gap_s=0.05):
@@ -268,13 +303,63 @@ class MercController:
         self.gamepad.update()
 
     def crouch(self):
+        """Circle/B - plain press. Dual-purpose per the user, 2026-07-31: while
+        LEFT TRIGGER is held, this same button instead SELECTS the mine
+        gadget - see select_gadget()."""
         self._tap_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_B)
 
     def action(self):
+        """Square/X - plain press. Dual-purpose per the user, 2026-07-31: while
+        LEFT TRIGGER is held, this same button instead SELECTS the taser
+        gadget - see select_gadget()."""
         self._tap_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_X)
 
-    def gadget(self):
-        self._tap_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_Y)
+    def jump(self, hold_seconds=0.1):
+        """Triangle/Y - CORRECTED 2026-07-31 by the user (memory.md part 30): this button was
+        previously called gadget() under an unverified "weapon/gadget select" guess - it's actually
+        jump. Renamed outright rather than kept as an alias, same as the melee()/quick_turn_180()
+        rename when THAT button assumption was corrected - see module docstring.
+
+        Dual-purpose per the user, 2026-07-31 (same session as this rename): while
+        LEFT TRIGGER is held, this same button instead SELECTS the grenade
+        gadget - see select_gadget(). Plain (untriggered) press is jump."""
+        self._tap_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_Y, hold_seconds)
+
+    # -- gadget select/use (per the user, 2026-07-31, memory.md part 30 item 4) --
+    # UNTESTED - described verbally by the user, not yet watched live. Hold LEFT
+    # TRIGGER, then tap one of the four face buttons to SELECT a gadget (each
+    # face button's plain-press meaning above is temporarily overridden while the
+    # trigger is held); LEFT BUMPER then USES whichever gadget is currently
+    # selected. Trigger-hold timing (settle before/after the tap) is a first-pass
+    # guess, not confirmed - watch live before trusting this, same discipline as
+    # every other control convention in this project.
+
+    def select_gadget(self, gadget, hold_seconds=0.15, settle_s=0.05):
+        """gadget: 'taser' (Square/X) | 'grenade' (Triangle/Y) | 'mine' (Circle/B)
+        | 'spytrap' (Cross/A) - holds left trigger, taps the corresponding face
+        button, then releases the trigger. See module docstring / the
+        per-button docstrings above for the plain-press-vs-triggered dual
+        meaning. UNTESTED - see this method's section comment."""
+        button_map = {
+            "taser": vg.XUSB_BUTTON.XUSB_GAMEPAD_X,
+            "grenade": vg.XUSB_BUTTON.XUSB_GAMEPAD_Y,
+            "mine": vg.XUSB_BUTTON.XUSB_GAMEPAD_B,
+            "spytrap": vg.XUSB_BUTTON.XUSB_GAMEPAD_A,
+        }
+        if gadget not in button_map:
+            raise ValueError(f"gadget must be one of {list(button_map)}")
+        self.gamepad.left_trigger_float(value_float=1.0)
+        self.gamepad.update()
+        time.sleep(settle_s)
+        self._tap_button(button_map[gadget], hold_seconds)
+        time.sleep(settle_s)
+        self.gamepad.left_trigger_float(value_float=0.0)
+        self.gamepad.update()
+
+    def use_gadget(self):
+        """Left bumper - deploys/uses whichever gadget is currently selected
+        (see select_gadget()). UNTESTED - see that method's section comment."""
+        self._tap_button(vg.XUSB_BUTTON.XUSB_GAMEPAD_LEFT_SHOULDER)
 
     # -- misc -------------------------------------------------------------
 

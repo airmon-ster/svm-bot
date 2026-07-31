@@ -9,62 +9,407 @@ is used).
 
 ---
 
-## Session 2026-07-31 (part 24 - aimbot reticle-tracking built, resuming part 23's paused thread; NOT yet live-tested)
+## Session 2026-07-31 (part 36 - hotspot-vs-spy intercept bias: rough draft built, live-tested, and a give-up threshold added)
 
-**Task:** user confirmed the next phase is the aimbot reticle-tracking work part 23 explicitly paused
-("resume once the user wants it"). Now that spy_tracker.py can non-cooperatively locate the spy
-(part 23), built the bearing/pitch-to-target control loop that keeps the merc's camera on it.
-Camera-tracking only - no auto-fire, no button input, just right-stick aim.
+**Task:** direct continuation of part 35 (spy control still unavailable for items 1/4/5, but the user
+had a spy positioned near an objective, enough to test hotspot-biasing) - user's own framing: "the merc
+should probably try to be between them and the closest hotspot," not chase the spy directly or camp a
+hotspot outright.
 
-### New `aimlock.py`
-- `compute_aim_error(merc_pos, merc_yaw_deg, merc_pitch_deg, target_pos) -> (yaw_err_deg, pitch_err_deg)`:
-  yaw reuses the already-trusted `desired_yaw = atan2(dy, dx)` convention (same one
-  `rvo.velocity_to_stick_input` uses, validated against 716 real recorded movement steps). Pitch is
-  NEW - `desired_pitch = atan2(dz, horizontal_dist)` - and is explicitly **UNVERIFIED LIVE**: per
-  merc_locator.py's own `ENTITY_PITCH_OFFSET` comment, pitch's degree *scale* (raw*360/65536, same
-  formula as yaw) was only ever applied by inference, never independently proven the way yaw's wrap
-  period proved it. Only pitch's *sign* (positive raw = look up) and raw clamp range (~+-72deg) are
-  solid. This module is pitch's first real consumer beyond passive display, so it needs its own live
-  watch-the-screen check before anything downstream trusts it.
-- `error_to_stick(yaw_err, pitch_err, yaw_gain=120.0, pitch_gain=60.0) -> (turn_x, turn_y)`: turn_x
-  matches rvo.py's existing `err/120.0` gain style. turn_y is **negated** relative to pitch_err - the
-  confirmed stick convention is right-stick y=-1.0 (`turn("up")`) = increases pitch/looks up, so a
-  positive pitch_err (need MORE pitch) has to map to NEGATIVE y. Both gains are untuned first-pass
-  guesses, flagged for re-tuning after a live watch, same as this project's other first-pass constants.
-- Offline sanity-checked (no game connection, pure math): target 90 deg left -> yaw_err=90; target
-  straight ahead, 50 units below at 100 units horizontal -> pitch_err=-26.57 (atan2(-50,100)); gain
-  round-trips confirm turn_y sign (+30 deg pitch_err -> turn_y=-0.5, -30 -> turn_y=+0.5). Confirms the
-  arithmetic is internally consistent - does NOT confirm the pitch degree-scale assumption itself,
-  which can only be checked by watching the real camera on screen.
-- CLI holds the merc fully stationary (forward=strafe=0, only the right stick moves) specifically so
-  the pitch convention can be validated in isolation, without movement steering as a confound - matches
-  a fixed point (`--target-x/y/z`, for calibration against a known landmark) or a live pointer
-  (`--spy-ptr`, re-read every tick). `--merc-ptr` optional, same auto-identify fallback pattern as
-  roam.py/spy_tracker.py.
+### New in `roam.py`: `load_hotspots()`, `nearest_hotspot()`, `intercept_point()`
+- `load_hotspots(map_name)`: reads `navmesh/<map>/hotspots.json` (part 32's `log_hotspot.py` output),
+  `[]` if none logged yet.
+- `nearest_hotspot(hotspots, pos)`: closest hotspot (2D X/Y) to a given position.
+- `intercept_point(spy_pos, hotspot_pos, t=0.5)`: rough first-draft "guard the objective" point - a
+  fraction `t` of the way from the spy toward its nearest hotspot, default a straight midpoint. NOT
+  derived from real terrain height at that point (Z is just carried from the hotspot's own logged Z).
 
-### `controller.py` - new `set_move_strafe_look(forward, strafe, turn_x, turn_y)`
-Same persistent-hold pattern as `set_move_strafe_turn`, extended to also drive right-stick Y - no
-existing persistent-hold method touched that axis before (only the fixed-duration `turn(direction,
-seconds)` did). Needed because aim-lock must hold a continuous right-stick deflection every tick, not
-a timed burst.
+In `main()`'s loop: when `--track-spy-ptr` is given AND hotspots exist for the map, the priority target
+fed into `pick_goal()` (already generic - see part 28, no changes needed there) becomes the midpoint
+between the spy's CURRENT position and whichever hotspot is closest to the spy right now (recomputed
+fresh every leg-pick, so it automatically follows the spy toward a different objective without any
+extra code - confirmed by the user's own understanding-check and this session's live test). Falls back
+to plain spy-chase (part 28's original behavior) when no hotspots are loaded, so existing runs without
+hotspot data are unaffected.
 
-### `roam.py` - optional `--track-spy-ptr`, threaded through `drive_one_hop`/`drive_to_goal`
-When given, `drive_one_hop`'s tick loop hands `turn_x`/`turn_y` entirely to aimlock's bearing/pitch
-math instead of `velocity_to_stick_input`'s path-heading turn_x + the swivel sweep (both disabled in
-this mode - they'd otherwise fight aim-lock for the same stick). `forward`/`strafe` are UNCHANGED -
-both were already computed relative to whatever the CURRENT yaw happens to be, so navigation doesn't
-care what the camera is doing. This is exactly the "decoupling camera-lock from movement via existing
-per-tick forward/strafe-relative-to-yaw decomposition" part 23 anticipated.
+### LIVE-TESTED, user confirmed: "i think it did a pretty good job"
+`roam.py --map Station --track-spy-ptr 0x013c9170 --duration 60 --leg-max-time 20` with a real spy near
+`station-control-left`: merc repeatedly targeted node 268 @ (362,-4498,150), which lines up closely
+with the actual computed midpoint between the spy's live position and that hotspot at the time. Some
+legs fell back to random (pick_goal's existing `spy_target_node != start_id` guard, part 28 - not new)
+when the merc was already near enough that the nearest node equaled start_id without being within
+ARRIVAL_TOL - a known, accepted quirk from the original spy-chase design, not something this session
+introduced.
 
-### Known follow-ups - this is all code, NOT yet run against the live game
-Per the approved plan (`tender-churning-mango.md`), next session should, in order: (1) run
-`aimlock.py` against a fixed known-landmark target with an obvious up/down offset, merc stationary,
-and watch the screen for correct tilt direction + no wild overshoot - this is the live check the
-pitch-scale assumption above needs; (2) run it again against a live `--spy-ptr` to confirm it tracks
-a moving target; (3) only after both pass, try `roam.py --track-spy-ptr` for a short run and confirm
-movement is unaffected while the camera independently tracks the spy. Gains (120/60) are first-guess
-constants, expect to retune after step 1's watch. Needs fresh merc/spy pointers each session as usual
-(heap addresses don't survive a restart) - reuse `spy_tracker.py`/`merc_locator.py` to get them.
+### New: `HOTSPOT_GIVEUP_DIST = 1500.0` (untuned first-pass guess)
+User's follow-up question exposed a real gap: the original version had NO distance cutoff - if the spy
+ran far from every hotspot, the merc would still compute a midpoint using whichever hotspot was LEAST
+far away, still effectively pulling toward the spy's general direction, never actually disengaging.
+Fixed: if the spy's distance to its own nearest hotspot exceeds `HOTSPOT_GIVEUP_DIST`, skip
+intercept-biasing for that leg entirely and fall back to normal random patrol instead. Prints which
+hotspot and how far over the threshold when this triggers, for live visibility.
+
+### Known follow-ups
+- `HOTSPOT_GIVEUP_DIST=1500.0` and `intercept_point()`'s `t=0.5` (straight midpoint, no weighting
+  toward spy vs. hotspot) are both untuned first-pass guesses - user was asked about tuning `t` and
+  chose to leave it at the simple midpoint for now.
+- The give-up threshold itself is CODE-ONLY as of this note - not yet live-tested (would need the spy
+  moved far from every logged hotspot to exercise it).
+- Still doesn't do anything smarter than "closest hotspot to the spy right now" - no prediction of
+  where the spy is headed, no awareness of which objectives matter more, no handling for the spy
+  already being past/behind the hotspot from the merc's perspective. All acknowledged as rough-draft
+  scope per the user's own framing of this task.
+
+---
+
+## Session 2026-07-31 (part 35 - gadget select/use LIVE-CONFIRMED for taser; found + documented a real virtual-pad warm-up requirement)
+
+**Task:** direct continuation of part 34, same session - live-testing `select_gadget()`/`use_gadget()`,
+the first time this project has ever exercised left trigger or left shoulder.
+
+### Real finding: fresh virtual pads need real warm-up time before PCSX2 accepts input at all
+First attempts (select_gadget('taser'), then a plain left-trigger hold) produced NOTHING visible on
+screen. User's diagnosis: "when the controller connects it takes pcsx2 a second to accept any input" -
+retried with an explicit 5s wait after `MercController()` construction and the gadget wheel opened.
+User then corrected the number: **7s, not 5s** ("remember to wait 7 seconds after you connect the
+controller start before pressing any button"). With that wait, `select_gadget('taser')` correctly
+opened the wheel AND selected taser specifically (confirmed by the user watching the highlight).
+
+### Second real finding: the FIRST real button press after that wait can still be dropped
+`use_gadget()` (left bumper) produced zero response even after the 7s wait, despite taser still showing
+selected and the PCSX2 binding for Left Shoulder confirmed correct (checked live: bound to
+`XInput-0/...`, not stale `SDL-0/...`). User asked to press left bumper 3 times in one run: **the 1st
+press did nothing, the 2nd and 3rd both fired the taser.** User's own hypothesis, not independently
+proven: "there may also be something in pcsx2 where it ignores the first input of any kind." Whatever
+the exact mechanism, this is now empirically established and reproducible.
+
+**Result: `select_gadget('taser')` + `use_gadget()` are both LIVE-CONFIRMED working** - correct gadget
+selected, correct button fires it - given the 7s wait and accepting the first real press might not land.
+
+### `controller.py` - new opt-in `MercController(warm_up_s=0.0)`
+Default unchanged (0 = no wait) since every OTHER script in this project's history has worked fine
+without an explicit wait - plausibly because they already did enough incidental setup (PINE connect,
+registry walk, etc.) before their first real input to absorb both delays naturally, and left
+trigger/left shoulder specifically have the least track record of any input this project uses. Callers
+of `select_gadget`/`use_gadget` (or anything sending input soon after construction) should pass
+`warm_up_s=7.0` explicitly. Does NOT try to silently "absorb" the dropped-first-press issue (no
+evidence a neutral `update()` counts as satisfying it, only a real press was ever observed to) -
+latency-critical callers hitting this should send a harmless throwaway real press first and discard
+its effect.
+
+### RE-TESTED (same session): all four gadgets now confirmed end-to-end, not just taser
+Using the same pattern (`MercController(warm_up_s=7.0)`, expect the first `use_gadget()` press after a
+fresh connection may be dropped, send 2 to be safe) - user confirmed live, one at a time:
+  - **Grenade** (Triangle/Y select): selected correctly, threw correctly. No positioning requirement.
+  - **Mine** (Circle/B select): selected correctly, placed correctly - REQUIRES the merc facing a wall
+    (user's instruction, confirmed before testing - mines/spytraps are wall-mounted, unlike
+    taser/grenade which have no positioning requirement).
+  - **Spytrap** (Cross/A select): selected correctly, placed correctly - same wall-facing requirement.
+
+**All four of `select_gadget()`'s options (`'taser'`, `'grenade'`, `'mine'`, `'spytrap'`) plus
+`use_gadget()` are now live-confirmed working**, not just code-complete. Item 4's gadget-switching gap
+(part 30) is resolved.
+
+**Tactical note from the user, for future combat/behavior work**: mines should be placed near hotspot/
+objective locations (the `nd133`/`hotspots.json` locations logged in part 32), not just anywhere along
+a wall - worth remembering when any future "defend an objective" or mine-placement behavior gets
+designed.
+
+### Known follow-ups
+- The "first press dropped" mechanism is still not understood, just empirically worked around by
+  expecting it and not treating one failed press as proof something is broken.
+- Mine/spytrap's wall-facing requirement is not yet enforced or checked anywhere in code - any future
+  autonomous behavior that places these needs to first confirm the merc is actually facing a wall
+  (no collision-mesh/geometry read exists yet to check this directly - see memorymapping.md's
+  still-open collision-mesh search - so this would need either a heuristic or user-supervised use for
+  now).
+
+---
+
+## Session 2026-07-31 (part 34 - gadget select/use implemented per the user's description, NOT yet live-tested)
+
+**Task:** direct continuation of part 33, same session - item 4's gadget-switching gap (part 30: "the
+gadget-switch button binding is still unverified/needs teaching to the assistant"). User described the
+scheme directly rather than this being discovered via live trial-and-error like every other binding so
+far: hold LEFT TRIGGER, then press Square/X=taser, Triangle/Y=grenade, Circle/B=mine, Cross/A=spytrap
+to SELECT a gadget; LEFT BUMPER then USES whichever is selected.
+
+### `controller.py` - new `select_gadget(gadget, hold_seconds=0.15, settle_s=0.05)` + `use_gadget()`
+`select_gadget()` holds left trigger (`left_trigger_float`), taps the mapped face button, releases the
+trigger - `gadget` one of `'taser'|'grenade'|'mine'|'spytrap'`. `use_gadget()` taps left bumper
+(`XUSB_GAMEPAD_LEFT_SHOULDER`). `settle_s` gaps around the tap are a first-pass guess (no live timing
+data yet, unlike e.g. `quick_turn_180()`'s carefully user-confirmed tap/gap timing).
+
+**Real dual-purpose discovery**: since these SAME four face buttons already have PLAIN-press meanings
+(`melee()`=Cross, `action()`=Square, `crouch()`=Circle, `jump()`=Triangle - the last one just corrected
+last session, part 31), holding left trigger must be what temporarily overrides their meaning to
+gadget-select. Updated each of those four methods' docstrings to note this - not a conflict, just two
+different bindings sharing the same physical buttons depending on trigger state.
+
+### Known follow-ups - UNTESTED, code-only
+Only smoke-tested that the vgamepad API calls themselves don't raise (`left_trigger_float`,
+`XUSB_GAMEPAD_LEFT_SHOULDER` both exist and accept the calls) - zero live confirmation that (a) this
+actually selects the right gadget in-game, (b) the settle timing is adequate (no rushed/dropped input),
+(c) use_gadget() actually deploys/fires rather than doing something else. Needs the same live
+watch-the-screen discovery process used for every other control convention here (e.g. quick_turn_180's
+tap/gap timing, or the melee/jump and gadget/jump corrections) before being trusted or wired into any
+autonomous behavior (item 4's close-range spy-behind-merc maneuver, part 30).
+
+---
+
+## Session 2026-07-31 (part 33 - standalone bunny-hopping removed from roam.py, per user redirect)
+
+**Task:** direct continuation of part 32, same session. User decided random/continuous bunny-hopping
+during ordinary roaming (part 31) isn't what they actually want - hopping should be reserved
+specifically for the future "spy enters the merc's bubble" close-range behavior (part 30, item 4/5
+territory), not a general background annoyance.
+
+### Removed: `JUMP_INTERVAL_S`, `bunny_hop_state`, and `--bunny-hop` from roam.py
+Fully reverted - the constant, the caller-owned `bunny_hop_state` parameter threaded through
+`drive_one_hop`/`drive_to_goal`, the tick-loop jump-tap logic, and the CLI flag are all gone.
+`roam.py --map Station` behaves exactly as it did before part 31.
+
+**Kept, deliberately**: `controller.py`'s `jump()` rename/correction (Triangle, not gadget - part 31)
+is a real, independently-useful bug fix regardless of where hopping ends up being used, and will be
+needed again for the bubble/close-range behavior later. Only the roam.py-level "hop periodically while
+roaming" wiring was removed, not the underlying corrected button binding.
+
+---
+
+## Session 2026-07-31 (part 32 - Station map hotspots logged, 4/4, via a new log_hotspot.py; also a real bug in THIS LOG's own edit process, found and fixed)
+
+**Task:** direct continuation of part 31, same session - map hotspot location logging (part 30, item
+2's "nd133s" = objective points, per the user's clarification: "these are the objective points. i
+would suggest having me navigate to them and prompt me to tell you when im there so you can log their
+locations").
+
+### New `log_hotspot.py`
+Minimal, read-only (position reads only, no controller input) tool: `--map`, `--merc-ptr`, `--name`
+appends `{name, x, y, z}` to `navmesh/<map>/hotspots.json`, reusing `pine_client.connect_auto` +
+`merc_locator.ENTITY_POS_OFFSET` the same way every other live script here does. `--list` prints the
+current set without logging anything new. Deliberately logging-only - does NOT implement the actual
+hotspot-BIASED goal selection (balanced against the existing spy-chase bias, part 28) that item 2
+originally called for; that's still separate follow-up work once there's data to bias toward.
+
+### Station map: 4/4 objective points logged, live, this session
+Workflow: assistant asked the user to navigate to each point and name it in chat; each time confirmed,
+ran `log_hotspot.py` immediately against the merc pointer already known valid this session
+(`0x0139e1b0`, same live session continuing since part 24 - confirmed via a live position read
+matching plausible bounds before starting).
+
+    station-balcony:        (1703.2, -3118.5, 660.6)
+    station-stairs:         (-1934.7, -3264.0, 660.6)
+    station-control-right:  (-41.2, -5737.4, 148.6)
+    station-control-left:   (-409.6, -4277.5, 148.6)
+
+### Known follow-ups
+- Hotspot-BIASED goal selection itself is not implemented yet - `pick_goal()` in roam.py (part 28)
+  currently only knows about spy-biased vs. random goals. Next step: extend it with a hotspot source,
+  and design the "balance chase-spy vs. don't wander too far from objectives" logic part 30 originally
+  flagged - genuinely needs both a spy AND hotspots active together to test meaningfully, so likely
+  blocked again until spy control/a second emulator is available (same blocker as items 1, 4, 5 from
+  part 30).
+- Only Station's hotspots are logged - other maps (if/when used) will need their own pass through this
+  same workflow.
+
+### Unrelated but important: this log's own part 27-30/32 headings got corrupted mid-edit, now fixed
+While adding this entry, found that several of THIS SESSION's own earlier edits to memory.md had a
+real bug: inserting a new part's content by matching just the PREVIOUS heading text as `old_string`,
+then writing `new_string` as [new content] WITHOUT re-appending that previous heading at the end -
+silently deleting it. This happened for parts 27, 28, 29, and 30's headings (their body content
+survived, un-lost, just headerless and effectively merged into whichever part's text preceded them),
+and separately part 24's entire block got left stranded at the very top of the file instead of its
+correct newest-first position (between 25 and 23), for the same root-cause reason applied to an
+earlier edit. Fixed by re-inserting all four missing headings in place and moving part 24's block back
+to the right spot - content itself was never lost, just misfiled. **Lesson: any edit that inserts new
+content "before the current newest heading" must end its replacement text with that SAME heading text
+restated verbatim - never just the new content - and should be spot-checked afterward (e.g. grep for
+all `^## Session` lines and eyeball the ordering) rather than assumed correct.**
+
+---
+
+## Session 2026-07-31 (part 31 - bunny-hopping implemented and live-tested; jump button corrected)
+
+**Task:** direct continuation of part 30, same session. User couldn't control the spy or set up a
+second emulator right now, so picked the spy-independent items to start on: bunny-hopping (item 3,
+melee explicitly excluded per the user - "we will just do the bunny hopping and no melee") and hotspot
+location logging groundwork (item 2 - see next part).
+
+### Real bug found first: "gadget" (Triangle) was actually never verified, and is really jump
+Implementing bunny-hopping needed a jump input, but `controller.py` had no confirmed jump button at
+all - the original jump() was renamed to melee() (part 21-22 correction) and nothing filled the gap.
+Asked the user directly rather than guess: **Triangle (previously `gadget()`, "weapon/gadget select",
+itself only ever a best-effort guess) is actually jump.** Same shape of mistake as the original
+melee/jump mixup - an assumed binding that was never independently verified. Fixed by renaming
+`gadget()` -> `jump()` outright (no back-compat alias, same as the melee rename) in `controller.py`,
+updated the module docstring's button table. **The real gadget/taser binding is now unknown again** -
+was never actually Triangle, still needs live discovery whenever item 4 (memory.md part 30) is picked
+up.
+
+### `roam.py` - new `--bunny-hop` flag
+`JUMP_INTERVAL_S` constant + a caller-owned `bunny_hop_state = [last_jump_time]` (mutable single-element
+list, same sharing pattern as `blocked_edges`) threaded through `drive_to_goal` -> `drive_one_hop`;
+taps `controller.jump()` on that cadence during the normal driving tick loop, independent of
+movement/stuck-recovery/combat. Opt-in flag, default off, matching this session's established pattern
+for new roam.py behaviors (`--track-spy-ptr` before it).
+
+**Live-tested successfully**: `roam.py --map Station --bunny-hop --duration 45` - user confirmed "it
+hopped the whole time, looked good," movement unaffected (4/5 legs reached, no new stuck hotspots).
+**Follow-up from the same live test**: user asked to reduce hop FREQUENCY, since each `jump()` call
+blocks the tick loop for ~0.1s (its `hold_seconds`), which eats into `aimlock.py`'s reaction cadence
+when camera-lock is also running - more frequent hops meant more ticks where the aim-lock controller
+couldn't react. Raised `JUMP_INTERVAL_S` from the tested 0.7s to 2.5s accordingly - **not yet
+re-tested at this new value**, next session should confirm it still looks like real bunny-hopping at
+this slower cadence and that it noticeably reduces any aim-lock jitter when combined with
+`--track-spy-ptr` (untested combination - today's live test didn't have `--track-spy-ptr` active
+simultaneously).
+
+---
+
+## Session 2026-07-31 (part 30 - next-session TODOs recorded; image recognition deprioritized)
+
+**Task:** a plan for auto-labeling image-recognition training data (using known merc/spy positions to
+project bounding boxes, then a Label Studio review pass) was drafted and presented, but the user
+redirected: five concrete merc-bot behavior improvements should come FIRST, all buildable on the
+existing roam.py/aimlock.py/controller.py stack with no new subsystems - unlike image recognition,
+which needs a whole new capture+projection+review pipeline. Nothing below is implemented yet - this is
+purely a recorded TODO list for whichever session picks this up next, in the user's own words where
+precision matters more than the assistant's guess.
+
+1. **Multi-spy target selection**: once two spies are in a session (needs a second emulator instance
+   set up to test), the merc's aim-lock should target whichever spy is CLOSEST to it, not assume a
+   single spy pointer the way `aimlock.py`/`spy_tracker.py` do everywhere today.
+2. **Map hotspot bias**: add point-of-interest/hotspot locations ("near the nd133s" - user's own
+   phrasing, meaning NOT understood by the assistant, needs clarification next session rather than a
+   guessed interpretation) that goal-selection should weight toward, balanced against the existing
+   spy-chase bias (part 28) so the merc doesn't wander arbitrarily far from objectives while chasing.
+3. **Roaming "annoyance" behaviors**: continuous jumping (bunny-hopping) and occasional melee layered
+   into ordinary roaming - not tied to combat or spy-proximity, just background behavior.
+4. **Close-range spy-behind-merc behavior**: when the spy is near the merc AND behind the merc's
+   view/facing, do repeated crouch up/down + standing quick-turn maneuvers, plus melee and the
+   taser/gadget weapon. Gadget-switch binding is still unverified (`controller.py`'s own docstring:
+   Triangle/gadget-select was only ever a "best-effort guess, NOT verified") - user says this will need
+   to be taught to the assistant, i.e. live-confirmed the same way melee/jump's binding was corrected
+   in part 21-22.
+5. **Distance-keeping "bubble" around the merc**: change spy-biased movement (part 28) from "close the
+   distance and stop within ARRIVAL_TOL" to maintaining a target standoff band - back away if the spy
+   closes in too fast/gets inside the bubble (e.g. charging the merc head-on), move to re-close the
+   distance if the spy circles/strafes around the merc (can increase separation even while not
+   retreating). User's own framing: "keep a bubble around the merc." Interacts with items 1 and 4
+   above - worth designing together, not in isolation.
+
+Image recognition (the auto-labeling plan: `projection.py` camera-space math, a one-time
+`calibrate_camera.py` fit for FOV + eye-height offset, `screen_capture.py` via win32gui+PIL,
+`auto_label.py` running alongside `roam.py --track-spy-ptr` to generate YOLO-format labeled frames, a
+Label Studio review pass using the already-installed `label_creation/env` tooling) is NOT abandoned,
+just explicitly deferred until after the five items above - see this plan if/when that resumes, it was
+fully drafted and just needs picking back up.
+
+---
+
+## Session 2026-07-31 (part 29 - Ghidra static analysis of SC3_ON.ELF, no PCSX2/live game needed)
+
+**Task:** user provided a Ghidra MCP server with `SC3_ON.ELF` (presumed the online/multiplayer
+executable) already loaded, and asked for anything useful found via static analysis while away from
+the keyboard - no live game/PCSX2 required for this, unlike everything else in this project.
+
+### Confirmed: this Ghidra database IS the same build used in every live session so far
+`0x001AC640` (the RE candidate PCSX2 disassembly flagged in memorymapping.md's "collision-mesh search"
+section but never got a clean decompile) exists here with the EXACT same body range
+(001ac640-001ad517) previously observed live. Same-build confirmation, not a coincidence - everything
+below can be trusted as describing the actual running game.
+
+### Real per-entity collision/movement-resolution function found and decompiled: 0x001AC640
+This is what memorymapping.md's collision-mesh search was looking for evidence of, and never got a
+clean confirm on via raw disassembly alone. Ghidra's decompile makes it unambiguous:
+- Operates generically on ANY entity pointer (called with the merc's own entity AND iterates other
+  entity pointers from a spatial query) - confirms the struct layout this project reverse-engineered
+  empirically (`ENTITY_POS_OFFSET=0x90` as a 128-bit vector, `ENTITY_PITCH_OFFSET=0x110`/
+  `ENTITY_YAW_OFFSET=0x114` as adjacent int32 slots) is the SAME layout the game's own code uses -
+  independent confirmation via a completely different method (static decompilation vs. empirical
+  breakpoint/memory-search), not just re-deriving the same facts.
+- Does real dynamic entity-vs-entity collision: queries nearby entities via a broadphase/spatial call
+  (`FUN_001c9550`), tests a proposed move (`param_3`, a vec3 delta) against each candidate, and adjusts
+  the move via a vtable "sweep/resolve" call when blocked. Fires game messages (event IDs `0x147`/
+  `0x148`, likely OnCollision-style) to self/other on contact.
+- **Does NOT settle whether STATIC LEVEL GEOMETRY collision lives in this same function or elsewhere** -
+  the deepest checks go through runtime vtable dispatch (`(**(code**)(*piVar3+0x8c))()` then further
+  virtual calls) that Ghidra's static decompiler can't resolve without manually reconstructing the
+  C++ class/vtable layout, which wasn't attempted this session (large, separate effort - same
+  conclusion memorymapping.md already reached, just via a different path this time). The original
+  "where's the collision mesh" question from memorymapping.md is still open.
+- A previously-flagged lead (a GP-relative table of 4 pointers, one suspected of maybe being level/
+  collision-specific) is now RULED OUT for a different reason than before: `0x4d8130`, which
+  memorymapping.md's search independently flagged, turns out here to just be an opaque constant
+  argument (likely a type/category tag) passed straight through into the broadphase query, not a
+  pointer to any data structure. Don't re-chase this specific address.
+
+### New lead: a SECOND entity contact-list array, actively used (unlike the known-empty one)
+CLAUDE.md/memorymapping.md's `+0x230`/`+0x234` "nearby entity array" was flagged as a real code path
+that nonetheless read back empty (`0,0`) in every session tried. `FUN_001AC640` walks a DIFFERENT
+array+count pair - **entity `+0x208` (pointer) / `+0x20C` (count)** - as a genuine, live contact list
+during actual collision resolution (iterates entity pointers, skips self, calls a vtable check function
+on each). This is a strong candidate to check empirically next time PCSX2 is live - if it's reliably
+populated (unlike +0x230/+0x234), it could be a much faster path to a full player roster than the
+current pool-region-detection heuristic. Caveat: its use in the decompiled function is gated by a
+`param_5 != 0` check (a caller-supplied flag) - not necessarily populated/walked on every code path
+that calls this function.
+
+### New unexplored struct offsets, found via this decompile, not yet independently confirmed live
+| Offset | Type (from decompile) | Notes |
+|---|---|---|
+| `+0x118` | int32 | Sits immediately after pitch(`+0x110`)/yaw(`+0x114`), saved/restored alongside them in the same pattern - a third orientation-related field (roll? something else?) never previously documented. |
+| `+0xD0/+0xD4/+0xD8` | float triple | Used as multipliers in a rotation/reflection calculation alongside position and orientation - possibly a basis/scale/velocity vector. Not identified. |
+| `+0xE0/+0xE4/+0xE8` | float triple | Same computation, paired with the above. Not identified. |
+| `+0x315`, `+0x319` | single bits (flag byte) | Checked before allowing collision/movement resolution to proceed at all - plausible candidates for is-alive/is-ragdoll/collision-enabled state, not confirmed. |
+| `+0x208` (ptr) / `+0x20C` (count) | pointer + int32 | See "new lead" above - actively-walked contact list. |
+| `+0x25C` | int32 (flag) | Checked on the OTHER entity in a contact pair - gates part of the resolve logic. |
+| `+0x28C/+0x290` | floats | Read from the other entity, used similarly to a collision radius/height in the resolve math. Not confirmed. |
+
+### Dead end, ruled out (don't re-chase): "Team="/"Health=" strings are NOT live entity properties
+These strings looked like a promising lead for a definitive spy-vs-merc discriminator (something this
+project has never had - see merc_locator.py's own note that `+0x2DC` "isn't discriminating"). Traced
+via xref to `FUN_0023b890`, which turned out to be a general-purpose **URL/URI parser** (handles
+`scheme://host:port/path?query`, standard component splitting) - `"Team="`/`"Health="` are query-string
+KEYS used for matchmaking/lobby connection strings (GameSpy-style, e.g.
+`gamespy://host:port/?Team=1&Health=100...`), not fields read from a live entity at runtime. Confirmed
+dead end, not worth another look via this string.
+
+### Follow-up (same session): identified what's actually encrypting the network traffic
+User asked specifically whether any strings point to the network obfuscation CLAUDE.md's abandoned
+packet-analysis approach found (7.2-7.95 bits/byte entropy past the 2-byte framing header, never
+identified as encryption vs. compression, or by what). Now answered concretely:
+- `CipherModule_Blowfish` / `:CBlowFish` - the game links a Blowfish cipher implementation, behind a
+  pluggable `CryptoAlgorithm` interface (`clPointerMap<void*, CryptoAlgorithm*>`).
+- `clGSEncryptMessage` (GameSpy-prefixed) + handshake-state log strings ("Read/Sending Encrypted
+  Message", "Encryption Established/Timeout") - this cipher is wired into a GameSpy-style networking
+  message layer.
+- **Real key exchange, not a static key**: `"Send/Read Public Key Msg"`, `"GenerateGlobalKeyPair()"`,
+  `"GenerateSessionKey()"`, `"Send/Read Cipher Key Msg"` - each connection negotiates a fresh
+  public/private keypair and derives a per-session key, which then drives the Blowfish encryption.
+  **This is why the entropy approach was correctly abandoned**: there's no static/hardcoded key sitting
+  in the binary to extract and apply to a captured pcap after the fact - recovering it would mean either
+  breaking the key exchange itself (impractical) or reading the negotiated session key out of live PS2
+  memory during the handshake, which is just the memory-reading approach this project already committed
+  to, via a different field. Concrete confirmation, not just an entropy-based guess, of why CLAUDE.md's
+  pivot away from packet analysis was the right call.
+- Also found nearby, but NOT part of this path (different subsystems, didn't chase further):
+  `auth_name`/`auth_key`/`peer_name`/`peer_key` strings look like generic PPP-authentication library
+  leftovers (classic RFC "peer" terminology, ties to the `PPP_VJC_COMP` strings found earlier); `Key1=`/
+  `Key2=` format strings look like more of the same URL-query-string subsystem that produced the
+  `Team=`/`Health=` dead end above, not cryptographic key material.
+
+### Not attempted this session (good next Ghidra target)
+Camera/look-input sensitivity code (the source of this project's empirically-probed deadzone ~0.33-0.36,
+saturation ~200-205deg/s, pitch clamp ~-71.8/+72.6deg - all measured via live stick-hold experiments in
+part 25, never confirmed against actual code constants). Not findable via the tools used this session
+(no immediate-value/byte-pattern search available in this Ghidra MCP surface, and no debug strings
+identify "camera"/"look"/"sensitivity" internals directly - this binary has zero recovered C++ class
+names, `list_classes` only returned Ghidra's own auto-generated switch-table labels). Best approach for
+a future session: get the exact PC address of the code that WRITES `+0x110`/`+0x114` from a live PCSX2
+breakpoint during a short, controlled stick-input test (brief enough to not disconnect anyone), then
+decompile that address in Ghidra - combining live+static instead of trying to find it via static
+analysis alone.
 
 ---
 
@@ -125,6 +470,10 @@ this level's layout happened to be a different stairwell than the one the spy wa
 that moment. Worth remembering as a real, positive property of "always chase current position, replan
 often" over anything more complex (predictive intercept, etc.) - at least on this level's geometry, it
 already produces intercept-like behavior for free.
+
+---
+
+## Session 2026-07-31 (part 27 - roam.py integration live-tested: tracking held on target the whole time, but single-tier bang-bang overshoots wildly - moved to two speed tiers)
 
 **Task:** direct continuation of part 26, same live session. User's request: have the merc roam
 autonomously (roam.py's navmesh/A* pipeline, spy held STATIONARY) while just watching whether the
@@ -302,6 +651,65 @@ only pitch was backwards.
 - roam.py's `--track-spy-ptr` integration (part 24) inherits both fixes automatically (calls the same
   `error_to_stick()`) but is even further from being live-tested than standalone aimlock.py - don't
   attempt it until standalone aim-lock itself looks solid live.
+
+---
+
+## Session 2026-07-31 (part 24 - aimbot reticle-tracking built, resuming part 23's paused thread; NOT yet live-tested)
+
+**Task:** user confirmed the next phase is the aimbot reticle-tracking work part 23 explicitly paused
+("resume once the user wants it"). Now that spy_tracker.py can non-cooperatively locate the spy
+(part 23), built the bearing/pitch-to-target control loop that keeps the merc's camera on it.
+Camera-tracking only - no auto-fire, no button input, just right-stick aim.
+
+### New `aimlock.py`
+- `compute_aim_error(merc_pos, merc_yaw_deg, merc_pitch_deg, target_pos) -> (yaw_err_deg, pitch_err_deg)`:
+  yaw reuses the already-trusted `desired_yaw = atan2(dy, dx)` convention (same one
+  `rvo.velocity_to_stick_input` uses, validated against 716 real recorded movement steps). Pitch is
+  NEW - `desired_pitch = atan2(dz, horizontal_dist)` - and is explicitly **UNVERIFIED LIVE**: per
+  merc_locator.py's own `ENTITY_PITCH_OFFSET` comment, pitch's degree *scale* (raw*360/65536, same
+  formula as yaw) was only ever applied by inference, never independently proven the way yaw's wrap
+  period proved it. Only pitch's *sign* (positive raw = look up) and raw clamp range (~+-72deg) are
+  solid. This module is pitch's first real consumer beyond passive display, so it needs its own live
+  watch-the-screen check before anything downstream trusts it.
+- `error_to_stick(yaw_err, pitch_err, yaw_gain=120.0, pitch_gain=60.0) -> (turn_x, turn_y)`: turn_x
+  matches rvo.py's existing `err/120.0` gain style. turn_y is **negated** relative to pitch_err - the
+  confirmed stick convention is right-stick y=-1.0 (`turn("up")`) = increases pitch/looks up, so a
+  positive pitch_err (need MORE pitch) has to map to NEGATIVE y. Both gains are untuned first-pass
+  guesses, flagged for re-tuning after a live watch, same as this project's other first-pass constants.
+- Offline sanity-checked (no game connection, pure math): target 90 deg left -> yaw_err=90; target
+  straight ahead, 50 units below at 100 units horizontal -> pitch_err=-26.57 (atan2(-50,100)); gain
+  round-trips confirm turn_y sign (+30 deg pitch_err -> turn_y=-0.5, -30 -> turn_y=+0.5). Confirms the
+  arithmetic is internally consistent - does NOT confirm the pitch degree-scale assumption itself,
+  which can only be checked by watching the real camera on screen.
+- CLI holds the merc fully stationary (forward=strafe=0, only the right stick moves) specifically so
+  the pitch convention can be validated in isolation, without movement steering as a confound - matches
+  a fixed point (`--target-x/y/z`, for calibration against a known landmark) or a live pointer
+  (`--spy-ptr`, re-read every tick). `--merc-ptr` optional, same auto-identify fallback pattern as
+  roam.py/spy_tracker.py.
+
+### `controller.py` - new `set_move_strafe_look(forward, strafe, turn_x, turn_y)`
+Same persistent-hold pattern as `set_move_strafe_turn`, extended to also drive right-stick Y - no
+existing persistent-hold method touched that axis before (only the fixed-duration `turn(direction,
+seconds)` did). Needed because aim-lock must hold a continuous right-stick deflection every tick, not
+a timed burst.
+
+### `roam.py` - optional `--track-spy-ptr`, threaded through `drive_one_hop`/`drive_to_goal`
+When given, `drive_one_hop`'s tick loop hands `turn_x`/`turn_y` entirely to aimlock's bearing/pitch
+math instead of `velocity_to_stick_input`'s path-heading turn_x + the swivel sweep (both disabled in
+this mode - they'd otherwise fight aim-lock for the same stick). `forward`/`strafe` are UNCHANGED -
+both were already computed relative to whatever the CURRENT yaw happens to be, so navigation doesn't
+care what the camera is doing. This is exactly the "decoupling camera-lock from movement via existing
+per-tick forward/strafe-relative-to-yaw decomposition" part 23 anticipated.
+
+### Known follow-ups - this is all code, NOT yet run against the live game
+Per the approved plan (`tender-churning-mango.md`), next session should, in order: (1) run
+`aimlock.py` against a fixed known-landmark target with an obvious up/down offset, merc stationary,
+and watch the screen for correct tilt direction + no wild overshoot - this is the live check the
+pitch-scale assumption above needs; (2) run it again against a live `--spy-ptr` to confirm it tracks
+a moving target; (3) only after both pass, try `roam.py --track-spy-ptr` for a short run and confirm
+movement is unaffected while the camera independently tracks the spy. Gains (120/60) are first-guess
+constants, expect to retune after step 1's watch. Needs fresh merc/spy pointers each session as usual
+(heap addresses don't survive a restart) - reuse `spy_tracker.py`/`merc_locator.py` to get them.
 
 ---
 

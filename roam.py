@@ -54,6 +54,14 @@ UNSTICK_ESCALATE_AFTER = 2
 SWIVEL_AMPLITUDE = 0.4   # extra right-stick deflection layered onto normal steering
 SWIVEL_PERIOD_S = 4.0    # one full left-right sweep every N seconds
 
+HOTSPOT_GIVEUP_DIST = 1500.0  # units - untuned first-pass guess (memory.md part 36): if the spy is
+                               # farther than this from its OWN nearest hotspot, treat it as not
+                               # threatening any objective right now and fall back to normal
+                               # patrol/random roaming instead of computing an intercept point that
+                               # would still just pull toward wherever the spy happens to be. Re-tune
+                               # live if this triggers too eagerly (gives up while the spy is still
+                               # meaningfully close to something) or too rarely (never gives up).
+
 
 def swivel_offset(t):
     """A slow side-to-side camera sweep layered onto normal steering, so the
@@ -205,14 +213,52 @@ def drive_one_hop(reader, controller, merc_ptr, tx, ty, avoidance_radius, hop_ti
     return False, unstick
 
 
+def load_hotspots(map_name):
+    """Returns the list of {"name","x","y","z"} dicts logged by log_hotspot.py
+    for this map, or [] if none exist yet (hotspot-biasing is then a no-op -
+    see main())."""
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "navmesh", map_name, "hotspots.json")
+    if not os.path.exists(path):
+        return []
+    with open(path) as f:
+        return json.load(f)
+
+
+def nearest_hotspot(hotspots, pos):
+    """Returns the hotspot dict closest (2D, X/Y - matches every other
+    goal/steering computation in this project) to `pos`, or None if
+    `hotspots` is empty."""
+    if not hotspots:
+        return None
+    x, y, _z = pos
+    return min(hotspots, key=lambda h: math.hypot(h["x"] - x, h["y"] - y))
+
+
+def intercept_point(spy_pos, hotspot_pos, t=0.5):
+    """Rough first-draft "guard the objective" point: a fraction `t` of the
+    way from the spy toward its nearest hotspot (0=at the spy, 1=at the
+    hotspot; default 0.5=straight midpoint) - per the user's own framing,
+    2026-07-31: "the merc should probably try to be between them and the
+    closest hotspot," not chase the spy directly or camp the hotspot.
+    2D (X/Y) only, matching every other goal computation here; Z is carried
+    from hotspot_pos purely because nearest_node() wants SOME Z and the
+    hotspot's own logged Z is as reasonable a guess as any for a rough
+    draft - not derived from real terrain height at the intercept point."""
+    sx, sy, _sz = spy_pos
+    hx, hy, hz = hotspot_pos
+    return (sx + (hx - sx) * t, sy + (hy - sy) * t, hz)
+
+
 def pick_goal(nodes, edges, node_ids, start_id, cluster_size, blocked_edges, spy_target_node=None):
     """Returns (goal_id, path), or (None, None) if no route was found after
-    retries. When `spy_target_node` is given (the navmesh node nearest the
-    spy's live position - see main()), tries routing there FIRST instead of
-    picking uniformly at random; falls back to the existing random-retry
-    loop if that route doesn't exist (e.g. blacklisted edges nearby) so a
-    temporarily-unreachable spy doesn't stall the whole run - the merc just
-    resumes normal random roaming until a route opens back up."""
+    retries. When `spy_target_node` is given (the navmesh node nearest
+    whatever the current priority target is - the spy's live position, or
+    (part 32/36) a hotspot-intercept point between the spy and its nearest
+    hotspot - see main()), tries routing there FIRST instead of picking
+    uniformly at random; falls back to the existing random-retry loop if
+    that route doesn't exist (e.g. blacklisted edges nearby) so a
+    temporarily-unreachable target doesn't stall the whole run - the merc
+    just resumes normal random roaming until a route opens back up."""
     if spy_target_node is not None and spy_target_node != start_id:
         path = hierarchical_astar(nodes, edges, start_id, spy_target_node, cluster_size=cluster_size,
                                    blocked_edges=blocked_edges)
@@ -434,6 +480,11 @@ def main():
     if spy_ptr is not None:
         print(f"[track-spy] camera-locking onto 0x{spy_ptr:08x} while roaming (aimlock.py) - "
               f"UNVERIFIED LIVE, see aimlock.py's module docstring")
+    hotspots = load_hotspots(args.map) if spy_ptr is not None else []
+    if hotspots:
+        print(f"[hotspot-intercept] {len(hotspots)} hotspot(s) loaded for map '{args.map}' - "
+              f"ROUGH DRAFT: merc will try to sit between the spy and its nearest hotspot instead of "
+              f"chasing the spy directly, see intercept_point()")
 
     t_start = time.time()
     legs_attempted = 0
@@ -454,15 +505,34 @@ def main():
 
             spy_target_node = None
             if spy_ptr is not None:
-                sx, sy, _sz = reader.read_f32_vec(spy_ptr + ENTITY_POS_OFFSET, 3)
-                if math.hypot(sx - x, sy - y) <= ARRIVAL_TOL:
-                    # Already at/near the spy's location - hold here (aimlock.py's camera-lock
-                    # keeps tracking regardless) instead of picking a fresh goal, random or
-                    # otherwise, which would just walk AWAY from the spy again.
-                    print(f"  already near spy (dist={math.hypot(sx - x, sy - y):.0f}) - holding")
-                    time.sleep(1.0)
-                    continue
-                spy_target_node = nearest_node(nodes, sx, sy, _sz)
+                spy_pos = reader.read_f32_vec(spy_ptr + ENTITY_POS_OFFSET, 3)
+                sx, sy, sz = spy_pos
+                tx_bias = ty_bias = tz_bias = None
+                target_label = None
+                if hotspots:
+                    hs = nearest_hotspot(hotspots, spy_pos)
+                    spy_to_hotspot_dist = math.hypot(hs["x"] - sx, hs["y"] - sy)
+                    if spy_to_hotspot_dist > HOTSPOT_GIVEUP_DIST:
+                        print(f"  spy is {spy_to_hotspot_dist:.0f} units from its nearest hotspot "
+                              f"('{hs['name']}') - beyond the {HOTSPOT_GIVEUP_DIST:.0f} give-up "
+                              f"threshold, not intercepting this leg (normal patrol instead)")
+                    else:
+                        tx_bias, ty_bias, tz_bias = intercept_point(spy_pos, (hs["x"], hs["y"], hs["z"]))
+                        target_label = f"intercept point toward '{hs['name']}'"
+                else:
+                    tx_bias, ty_bias, tz_bias = sx, sy, sz
+                    target_label = "spy"
+
+                if tx_bias is not None:
+                    dist_to_bias = math.hypot(tx_bias - x, ty_bias - y)
+                    if dist_to_bias <= ARRIVAL_TOL:
+                        # Already at/near the priority target - hold here (aimlock.py's camera-lock
+                        # keeps tracking the SPY regardless of what's being chased) instead of
+                        # picking a fresh goal, random or otherwise, which would just walk away again.
+                        print(f"  already near {target_label} (dist={dist_to_bias:.0f}) - holding")
+                        time.sleep(1.0)
+                        continue
+                    spy_target_node = nearest_node(nodes, tx_bias, ty_bias, tz_bias)
 
             goal_id, path = pick_goal(nodes, edges, node_ids, start_id, args.cluster_size, blocked_edges,
                                        spy_target_node)
@@ -473,7 +543,12 @@ def main():
                 continue
             read_pose(reader, merc_ptr, pose_log)  # log the sample that actually starts this leg
             legs_attempted += 1
-            chase_note = " [chasing spy]" if goal_id == spy_target_node else ""
+            if goal_id != spy_target_node:
+                chase_note = ""
+            elif hotspots:
+                chase_note = " [intercepting spy<->hotspot]"
+            else:
+                chase_note = " [chasing spy]"
             print(f"[leg {legs_attempted}] -> node {goal_id} @ ({nodes[goal_id][0]:.0f},"
                   f"{nodes[goal_id][1]:.0f},{nodes[goal_id][2]:.0f}){chase_note} - initial plan {len(path)} "
                   f"waypoints, {path_length(path, nodes):.0f} units (replanned every hop, see "
